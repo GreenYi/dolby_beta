@@ -109,30 +109,32 @@ public class Hook {
                             //修复登录失败
                             new LoginFixHook(context);
                             ClassHelper.getCacheClassList(context, versionCode, () -> {
+                                //禁用新版 Aegis / XEAPI 加密
+                                ProxyHook.disableAegis(context);
                                 //获取账号信息
-                                new UserProfileHook(context);
+                                try { new UserProfileHook(context); } catch (Throwable t) { XposedBridge.log(t); }
                                 //网络访问
-                                new EAPIHook(context);
+                                try { new EAPIHook(context); } catch (Throwable t) { XposedBridge.log(t); }
                                 //下载MD5校验
-                                new DownloadMD5Hook(context);
+                                try { new DownloadMD5Hook(context); } catch (Throwable t) { XposedBridge.log(t); }
                                 //夜间模式
-                                new NightModeHook(context, versionCode);
+                                try { new NightModeHook(context, versionCode); } catch (Throwable t) { XposedBridge.log(t); }
                                 //精简tab
-                                new HideTabHook(context, versionCode);
+                                try { new HideTabHook(context, versionCode); } catch (Throwable t) { XposedBridge.log(t); }
                                 //精简侧边栏
-                                new HideSidebarHook(context, versionCode);
+                                try { new HideSidebarHook(context, versionCode); } catch (Throwable t) { XposedBridge.log(t); }
                                 //移除Banner
-                                new HideBannerHook(context, versionCode);
+                                try { new HideBannerHook(context, versionCode); } catch (Throwable t) { XposedBridge.log(t); }
                                 //隐藏小红点
-                                new HideBubbleHook(context);
+                                try { new HideBubbleHook(context); } catch (Throwable t) { XposedBridge.log(t); }
                                 //黑胶停转，隐藏K歌按钮
-                                new PlayerActivityHook(context, versionCode);
+                                try { new PlayerActivityHook(context, versionCode); } catch (Throwable t) { XposedBridge.log(t); }
                                 //打开评论后优先显示最热评论
-                                new CommentHotClickHook(context);
+                                try { new CommentHotClickHook(context); } catch (Throwable t) { XposedBridge.log(t); }
                                 //绕过CDN责任链拦截器检测
-                                new CdnHook(context, versionCode);
+                                try { new CdnHook(context, versionCode); } catch (Throwable t) { XposedBridge.log(t); }
                                 //广告移除增强
-                                new AdExtraHook();
+                                try { new AdExtraHook(); } catch (Throwable t) { XposedBridge.log(t); }
 
                                 mainProcessInit = true;
                                 if (mainProcessInit && playProcessInit)
@@ -167,8 +169,9 @@ public class Hook {
                                 public void onReceive(Context c, Intent intent) {
                                     if (msg_hook_play_process.equals(intent.getAction())) {
                                         ClassHelper.getCacheClassList(context, versionCode, () -> {
-                                            new EAPIHook(context);
-                                            new CdnHook(context, versionCode);
+                                            ProxyHook.disableAegis(context);
+                                            try { new EAPIHook(context); } catch (Throwable t) { XposedBridge.log(t); }
+                                            try { new CdnHook(context, versionCode); } catch (Throwable t) { XposedBridge.log(t); }
                                         });
                                     }
                                 }

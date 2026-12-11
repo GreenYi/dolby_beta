@@ -17,6 +17,8 @@ import android.os.Build;
 
 import androidx.annotation.RequiresApi;
 
+import de.robv.android.xposed.XposedBridge;
+
 /**
  * 一个通用的Notification工具
  * <p>
@@ -49,36 +51,53 @@ public class NotificationHelper {
      */
     @RequiresApi(api = Build.VERSION_CODES.M)
     public void sendUnLockNotification(Context context, int appId, String ticker, String title, String content) {
-        Notification.Builder builder = new Notification.Builder(context);
-        ApplicationInfo applicationInfo = context.getApplicationInfo();
-        Drawable drawable = applicationInfo.loadIcon(context.getPackageManager());
-        Bitmap bitmap = Bitmap.createBitmap(drawable.getIntrinsicWidth(), drawable.getIntrinsicHeight(),
-                drawable.getOpacity() != PixelFormat.OPAQUE ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565);
-        Canvas canvas = new Canvas(bitmap);
-        drawable.setBounds(0, 0, drawable.getIntrinsicWidth(), drawable.getIntrinsicHeight());
-        drawable.draw(canvas);
-        Icon icon = Icon.createWithBitmap(bitmap);
-        builder.setSmallIcon(icon)
-                .setContentIntent(PendingIntent.getActivity(context, 0, new Intent(), 0))
-                .setContentTitle(title)
-                .setTicker(ticker)
-                .setAutoCancel(true)
-                .setDefaults(Notification.DEFAULT_LIGHTS);
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel notificationChannel = new NotificationChannel(context.getPackageName() + appId, "UnblockNeteaseMusic", NotificationManager.IMPORTANCE_HIGH);
-            notificationChannel.enableLights(true);
-            notificationChannel.enableVibration(true);
-            notificationChannel.setVibrationPattern(new long[]{200L, 200L, 200L, 200L});
-            notificationChannel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), Notification.AUDIO_ATTRIBUTES_DEFAULT);
-            builder.setChannelId(context.getPackageName() + appId);
-            mNotificationManager.createNotificationChannel(notificationChannel);
-        } else {
-            builder.setVibrate(new long[]{200L, 200L, 200L, 200L});
-            builder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION));
-        }
+        try {
+            if (mNotificationManager == null || context == null)
+                return;
+            Notification.Builder builder = new Notification.Builder(context);
+            ApplicationInfo applicationInfo = context.getApplicationInfo();
+            Drawable drawable = null;
+            try {
+                if (context.getPackageManager() != null && applicationInfo != null)
+                    drawable = applicationInfo.loadIcon(context.getPackageManager());
+            } catch (Throwable ignored) {
+            }
+            if (drawable != null && drawable.getIntrinsicWidth() > 0 && drawable.getIntrinsicHeight() > 0) {
+                Bitmap bitmap = Bitmap.createBitmap(drawable.getIntrinsicWidth(), drawable.getIntrinsicHeight(),
+                        drawable.getOpacity() != PixelFormat.OPAQUE ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565);
+                Canvas canvas = new Canvas(bitmap);
+                drawable.setBounds(0, 0, drawable.getIntrinsicWidth(), drawable.getIntrinsicHeight());
+                drawable.draw(canvas);
+                Icon icon = Icon.createWithBitmap(bitmap);
+                builder.setSmallIcon(icon);
+            } else if (applicationInfo != null && applicationInfo.icon != 0) {
+                builder.setSmallIcon(applicationInfo.icon);
+            } else {
+                builder.setSmallIcon(android.R.drawable.stat_notify_error);
+            }
+            builder.setContentIntent(PendingIntent.getActivity(context, 0, new Intent(), 0))
+                    .setContentTitle(title)
+                    .setTicker(ticker)
+                    .setAutoCancel(true)
+                    .setDefaults(Notification.DEFAULT_LIGHTS);
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel notificationChannel = new NotificationChannel(context.getPackageName() + appId, "UnblockNeteaseMusic", NotificationManager.IMPORTANCE_HIGH);
+                notificationChannel.enableLights(true);
+                notificationChannel.enableVibration(true);
+                notificationChannel.setVibrationPattern(new long[]{200L, 200L, 200L, 200L});
+                notificationChannel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), Notification.AUDIO_ATTRIBUTES_DEFAULT);
+                builder.setChannelId(context.getPackageName() + appId);
+                mNotificationManager.createNotificationChannel(notificationChannel);
+            } else {
+                builder.setVibrate(new long[]{200L, 200L, 200L, 200L});
+                builder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION));
+            }
 
-        Notification notification = new Notification.BigTextStyle(builder).bigText(content).build();
-        mNotificationManager.notify(appId, notification);
+            Notification notification = new Notification.BigTextStyle(builder).bigText(content).build();
+            mNotificationManager.notify(appId, notification);
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
     }
 
     /**

@@ -4,11 +4,14 @@ import android.content.Context;
 import android.os.Bundle;
 
 
+import com.raincat.dolby_beta.helper.ClassHelper;
 import com.raincat.dolby_beta.helper.ExtraHelper;
 import com.raincat.dolby_beta.helper.ScriptHelper;
 import com.raincat.dolby_beta.helper.SettingHelper;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.util.Arrays;
@@ -39,6 +42,7 @@ public class ProxyHook {
     private static SSLSocketFactory socketFactory;
     private static Object objectProxy;
     private static Object objectSSLSocketFactory;
+    private static volatile boolean aegisHooked = false;
 
     private String fieldSSLSocketFactory;
     private String fieldHttpUrl = "url";
@@ -72,7 +76,7 @@ public class ProxyHook {
                     urlField.setAccessible(true);
                     Object urlObj = urlField.get(request);
                     for (String url : whiteUrlList) {
-                       if (urlObj.toString().contains(url)) {
+                        if (urlObj != null && urlObj.toString().contains(url)) {
                             setProxy(context, client);
                             break;
                         }
@@ -87,7 +91,8 @@ public class ProxyHook {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     super.beforeHookedMethod(param);
-                    if (param.args[0].getClass().getName().contains("com.netease.cloudmusic.network.cronet"))
+                    if (param.args.length > 0 && param.args[0] != null
+                            && param.args[0].getClass().getName().contains("com.netease.cloudmusic.network.cronet"))
                         param.setResult(param.thisObject);
                 }
             });
@@ -103,6 +108,57 @@ public class ProxyHook {
                     ScriptHelper.startScript();
                 }
             }
+        }
+    }
+
+    /**
+     * 禁用新版网易云 Aegis / XEAPI 加密，恢复标准 EAPI 请求路径
+     */
+    public static void disableAegis(Context context) {
+        if (aegisHooked)
+            return;
+        aegisHooked = true;
+        try {
+            Class<?> aegisClass = ClassHelper.AegisConfig.getClazz();
+            String aegisMethod = ClassHelper.AegisConfig.getMethodName();
+            if (aegisClass != null && aegisMethod != null) {
+                for (Method m : aegisClass.getDeclaredMethods()) {
+                    if (m.getName().equals(aegisMethod)
+                            && m.getParameterTypes().length == 0
+                            && m.getReturnType() == boolean.class
+                            && !Modifier.isAbstract(m.getModifiers())) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(false);
+                            }
+                        });
+                        XposedBridge.log("dolby_beta: disabled Aegis via " + aegisClass.getName() + "." + m.getName());
+                    }
+                }
+            }
+
+            List<Class<?>> interceptorClasses = new java.util.ArrayList<>();
+            Class<?> baseInterceptor = ClassHelper.AegisConfig.getEncryptInterceptorClazz();
+            if (baseInterceptor != null)
+                interceptorClasses.add(baseInterceptor);
+            interceptorClasses.addAll(ClassHelper.AegisConfig.getEncryptInterceptorSubClazzList());
+            for (Class<?> cls : interceptorClasses) {
+                for (Method m : cls.getDeclaredMethods()) {
+                    if (m.getParameterTypes().length == 0
+                            && m.getReturnType() == boolean.class
+                            && !Modifier.isAbstract(m.getModifiers())) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(false);
+                            }
+                        });
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(t);
         }
     }
 

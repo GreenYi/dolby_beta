@@ -12,7 +12,12 @@ import com.raincat.dolby_beta.utils.Tools;
 import org.jf.dexlib2.DexFileFactory;
 import org.jf.dexlib2.dexbacked.DexBackedClassDef;
 import org.jf.dexlib2.dexbacked.DexBackedDexFile;
+import org.jf.dexlib2.iface.MethodImplementation;
 import org.jf.dexlib2.iface.MultiDexContainer;
+import org.jf.dexlib2.iface.instruction.Instruction;
+import org.jf.dexlib2.iface.instruction.ReferenceInstruction;
+import org.jf.dexlib2.iface.reference.Reference;
+import org.jf.dexlib2.iface.reference.StringReference;
 import org.json.JSONObject;
 
 import java.io.Closeable;
@@ -28,6 +33,7 @@ import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,6 +41,7 @@ import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
+import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 
 import static de.robv.android.xposed.XposedHelpers.findClass;
@@ -56,6 +63,19 @@ public class ClassHelper {
     private static ClassLoader classLoader = null;
     //dex缓存
     private static List<String> classCacheList = null;
+    //关键混淆类映射缓存
+    private static Map<String, String> resolvedClassMap = null;
+    private static final String RESOLVED_CACHE_PREFIX = "class-resolved-";
+    private static final String KEY_SCAN_VERSION = "scan_version";
+    private static final String SCAN_VERSION_VALUE = "2";
+    private static final String KEY_AEGIS_CLASS = "aegis_class";
+    private static final String KEY_AEGIS_METHOD = "aegis_method";
+    private static final String KEY_ENCRYPT_INTERCEPTOR = "encrypt_interceptor";
+    private static final String KEY_ENCRYPT_INTERCEPTOR_SUB = "encrypt_interceptor_sub";
+    private static final String KEY_RESPONSE_CONVERTER_CLASS = "response_converter_class";
+    private static final String KEY_RESPONSE_CONVERTER_METHOD = "response_converter_method";
+    private static final String KEY_HTTP_REQUEST_CLASS = "http_request_class";
+    private static final String KEY_HTTP_INTERCEPTOR = "http_interceptor";
     //dex缓存路径
     private static String classCachePath = null;
     //网易云版本
@@ -69,12 +89,17 @@ public class ClassHelper {
             if (cacheFile.exists() || cacheFile.mkdirs())
                 classCachePath = cacheFile.getPath();
         }
-        if (classCacheList == null) {
-            if (SettingHelper.getInstance().isEnable(SettingHelper.dex_key))
+        if (classCacheList == null || resolvedClassMap == null) {
+            if (SettingHelper.getInstance().isEnable(SettingHelper.dex_key)) {
                 classCacheList = FileHelper.readFileFromSD(classCachePath + File.separator + "class-" + version);
-            else
+                loadResolvedClassMap(version);
+            } else {
                 classCacheList = new ArrayList<>();
-            if (classCacheList.size() == 0) {
+                resolvedClassMap = new ConcurrentHashMap<>();
+            }
+            if (classCacheList.size() == 0 || !SCAN_VERSION_VALUE.equals(resolvedClassMap.get(KEY_SCAN_VERSION))) {
+                classCacheList = new ArrayList<>();
+                resolvedClassMap = new ConcurrentHashMap<>();
                 new Thread(() -> getCacheClassByZip(context, version, listener)).start();
             } else
                 listener.onGet();
@@ -82,29 +107,175 @@ public class ClassHelper {
             listener.onGet();
     }
 
+    private static void loadResolvedClassMap(int version) {
+        resolvedClassMap = new ConcurrentHashMap<>();
+        List<String> lines = FileHelper.readFileFromSD(classCachePath + File.separator + RESOLVED_CACHE_PREFIX + version);
+        for (String line : lines) {
+            int idx = line.indexOf('=');
+            if (idx > 0) {
+                resolvedClassMap.put(line.substring(0, idx), line.substring(idx + 1));
+            }
+        }
+    }
+
+    private static void saveResolvedClassMap(int version) {
+        if (resolvedClassMap == null)
+            return;
+        resolvedClassMap.put(KEY_SCAN_VERSION, SCAN_VERSION_VALUE);
+        List<String> lines = new ArrayList<>();
+        for (Map.Entry<String, String> entry : resolvedClassMap.entrySet()) {
+            if (entry.getValue() != null && !entry.getValue().isEmpty()) {
+                lines.add(entry.getKey() + "=" + entry.getValue());
+            }
+        }
+        FileHelper.writeFileFromSD(classCachePath + File.separator + RESOLVED_CACHE_PREFIX + version, lines);
+    }
+
+    private static String descriptorToClassName(String descriptor) {
+        if (descriptor != null && descriptor.startsWith("L") && descriptor.endsWith(";")) {
+            return descriptor.substring(1, descriptor.length() - 1).replace("/", ".");
+        }
+        return descriptor;
+    }
+
+    private static boolean isCandidateAppClass(String type) {
+        return !type.startsWith("Ljava/") && !type.startsWith("Ljavax/")
+                && !type.startsWith("Landroid/") && !type.startsWith("Landroidx/")
+                && !type.startsWith("Lkotlin/") && !type.startsWith("Lkotlinx/")
+                && !type.startsWith("Lcom/google/") && !type.startsWith("Lokhttp3/")
+                && !type.startsWith("Lokio/") && !type.startsWith("Lorg/")
+                && !type.startsWith("Lcom/alibaba/") && !type.startsWith("Lio/");
+    }
+
+    private static boolean methodContainsString(org.jf.dexlib2.iface.Method method, String needle, boolean exact) {
+        MethodImplementation impl = method.getImplementation();
+        if (impl == null)
+            return false;
+        for (Instruction insn : impl.getInstructions()) {
+            if (insn instanceof ReferenceInstruction) {
+                Reference ref = ((ReferenceInstruction) insn).getReference();
+                if (ref instanceof StringReference) {
+                    String value = ((StringReference) ref).getString();
+                    if (exact ? needle.equals(value) : value.contains(needle)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private static synchronized void getCacheClassByZip(Context context, int version, OnCacheClassListener listener) {
-        try {
+        try (ZipFile zipFile = new ZipFile(new File(context.getPackageResourcePath()))) {
             // 不用 ZipDexContainer 因为会验证zip里面的文件是不是dex，会慢一点
             File appInstallFile = new File(context.getPackageResourcePath());
-            Enumeration<? extends ZipEntry> zip = new ZipFile(appInstallFile).entries();
+            Enumeration<? extends ZipEntry> zip = zipFile.entries();
+            String encryptBaseDescriptor = null;
+            DexBackedDexFile encryptBaseDexFile = null;
             while (zip.hasMoreElements()) {
                 ZipEntry dexInZip = zip.nextElement();
                 if (dexInZip.getName().startsWith("classes") && dexInZip.getName().endsWith(".dex")) {
                     MultiDexContainer.DexEntry<? extends DexBackedDexFile> dexEntry = DexFileFactory.loadDexEntry(appInstallFile, dexInZip.getName(), true, null);
                     DexBackedDexFile dexFile = dexEntry.getDexFile();
+
+                    boolean hasAegis = false;
+                    boolean hasEncryptEApi = false;
+                    boolean hasEmptyBody = false;
+                    boolean hasCdn = false;
+                    for (String s : dexFile.getStringSection()) {
+                        if ("network#aegisEncryptEnabled".equals(s)) {
+                            hasAegis = true;
+                        } else if ("Empty response body".equals(s)) {
+                            hasEmptyBody = true;
+                        } else if ("CloudMusicCdnInterceptor".equals(s)) {
+                            hasCdn = true;
+                        } else if (s.contains("function: encryptEApi")) {
+                            hasEncryptEApi = true;
+                        }
+                        if (hasAegis && hasEncryptEApi && hasEmptyBody && hasCdn)
+                            break;
+                    }
+
                     for (DexBackedClassDef classDef : dexFile.getClasses()) {
                         String classType = classDef.getType();
                         if (classType.contains("com/netease/cloudmusic") || classType.contains("okhttp3")) {
-                            classType = classType.substring(1, classType.length() - 1).replace("/", ".");
-                            classCacheList.add(classType);
+                            classCacheList.add(descriptorToClassName(classType));
+                        }
+
+                        if (!isCandidateAppClass(classType))
+                            continue;
+
+                        if (hasAegis && !resolvedClassMap.containsKey(KEY_AEGIS_CLASS)) {
+                            for (org.jf.dexlib2.iface.Method m : classDef.getMethods()) {
+                                if (m.getParameters().isEmpty() && "Z".equals(m.getReturnType())
+                                        && methodContainsString(m, "network#aegisEncryptEnabled", true)) {
+                                    resolvedClassMap.put(KEY_AEGIS_CLASS, descriptorToClassName(classType));
+                                    resolvedClassMap.put(KEY_AEGIS_METHOD, m.getName());
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (hasEncryptEApi && encryptBaseDescriptor == null
+                                && classDef.getInterfaces().contains("Lokhttp3/Interceptor;")) {
+                            for (org.jf.dexlib2.iface.Method m : classDef.getMethods()) {
+                                if (methodContainsString(m, "function: encryptEApi", false)) {
+                                    encryptBaseDescriptor = classType;
+                                    encryptBaseDexFile = dexFile;
+                                    resolvedClassMap.put(KEY_ENCRYPT_INTERCEPTOR, descriptorToClassName(classType));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (hasEmptyBody && !resolvedClassMap.containsKey(KEY_RESPONSE_CONVERTER_CLASS)
+                                && "Ljava/lang/Object;".equals(classDef.getSuperclass())
+                                && classDef.getInterfaces().size() == 1) {
+                            for (org.jf.dexlib2.iface.Method m : classDef.getMethods()) {
+                                if (!Modifier.isStatic(m.getAccessFlags())
+                                        && "Ljava/lang/String;".equals(m.getReturnType())
+                                        && m.getParameters().size() == 2
+                                        && "Lokhttp3/Response;".equals(m.getParameters().get(1).getType())
+                                        && methodContainsString(m, "Empty response body", true)) {
+                                    resolvedClassMap.put(KEY_RESPONSE_CONVERTER_CLASS, descriptorToClassName(classType));
+                                    resolvedClassMap.put(KEY_RESPONSE_CONVERTER_METHOD, m.getName());
+                                    resolvedClassMap.put(KEY_HTTP_REQUEST_CLASS, descriptorToClassName(m.getParameters().get(0).getType()));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (hasCdn && !resolvedClassMap.containsKey(KEY_HTTP_INTERCEPTOR)
+                                && classType.startsWith("Lcom/netease/cloudmusic/network/")
+                                && classDef.getInterfaces().contains("Lokhttp3/Interceptor;")) {
+                            for (org.jf.dexlib2.iface.Method m : classDef.getMethods()) {
+                                if (methodContainsString(m, "CloudMusicCdnInterceptor", true)) {
+                                    resolvedClassMap.put(KEY_HTTP_INTERCEPTOR, descriptorToClassName(classType));
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
+            if (encryptBaseDescriptor != null && encryptBaseDexFile != null) {
+                StringBuilder subs = new StringBuilder();
+                for (DexBackedClassDef classDef : encryptBaseDexFile.getClasses()) {
+                    if (encryptBaseDescriptor.equals(classDef.getSuperclass())) {
+                        if (subs.length() > 0)
+                            subs.append(",");
+                        subs.append(descriptorToClassName(classDef.getType()));
+                    }
+                }
+                if (subs.length() > 0) {
+                    resolvedClassMap.put(KEY_ENCRYPT_INTERCEPTOR_SUB, subs.toString());
+                }
+            }
         } catch (Exception e) {
-            e.printStackTrace();
+            XposedBridge.log(e);
         } finally {
             FileHelper.writeFileFromSD(classCachePath + File.separator + "class-" + version, classCacheList);
+            saveResolvedClassMap(version);
             listener.onGet();
         }
     }
@@ -625,6 +796,74 @@ public class ClassHelper {
         }
     }
 
+    public static class AegisConfig {
+        public static Class<?> getClazz() {
+            String name = resolvedClassMap != null ? resolvedClassMap.get(KEY_AEGIS_CLASS) : null;
+            return name != null ? findClassIfExists(name, classLoader) : null;
+        }
+
+        public static String getMethodName() {
+            return resolvedClassMap != null ? resolvedClassMap.get(KEY_AEGIS_METHOD) : null;
+        }
+
+        public static Class<?> getEncryptInterceptorClazz() {
+            String name = resolvedClassMap != null ? resolvedClassMap.get(KEY_ENCRYPT_INTERCEPTOR) : null;
+            return name != null ? findClassIfExists(name, classLoader) : null;
+        }
+
+        public static List<Class<?>> getEncryptInterceptorSubClazzList() {
+            List<Class<?>> result = new ArrayList<>();
+            String subs = resolvedClassMap != null ? resolvedClassMap.get(KEY_ENCRYPT_INTERCEPTOR_SUB) : null;
+            if (subs != null && !subs.isEmpty()) {
+                for (String name : subs.split(",")) {
+                    Class<?> sub = findClassIfExists(name.trim(), classLoader);
+                    if (sub != null) {
+                        result.add(sub);
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
+    public static class ResponseConverter {
+        private static Method convertMethod;
+        private static boolean resolvedAttempted;
+
+        public static Method getMethod() {
+            if (!resolvedAttempted) {
+                resolvedAttempted = true;
+                String clsName = resolvedClassMap != null ? resolvedClassMap.get(KEY_RESPONSE_CONVERTER_CLASS) : null;
+                String methodName = resolvedClassMap != null ? resolvedClassMap.get(KEY_RESPONSE_CONVERTER_METHOD) : null;
+                if (clsName != null && methodName != null) {
+                    Class<?> clazz = findClassIfExists(clsName, classLoader);
+                    if (clazz != null) {
+                        for (Method m : clazz.getDeclaredMethods()) {
+                            Class<?>[] params = m.getParameterTypes();
+                            if (m.getName().equals(methodName)
+                                    && params.length == 2
+                                    && "okhttp3.Response".equals(params[1].getName())
+                                    && m.getReturnType() == String.class) {
+                                convertMethod = m;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return convertMethod;
+        }
+
+        public static Class<?> getHttpRequestClazz() {
+            Method m = getMethod();
+            if (m != null && m.getParameterTypes().length >= 1) {
+                return m.getParameterTypes()[0];
+            }
+            String reqCls = resolvedClassMap != null ? resolvedClassMap.get(KEY_HTTP_REQUEST_CLASS) : null;
+            return reqCls != null ? findClassIfExists(reqCls, classLoader) : null;
+        }
+    }
+
     /**
      * 获取请求URL
      */
@@ -633,6 +872,11 @@ public class ClassHelper {
 
         static Class<?> getClazz(Context context) {
             if (clazz == null) {
+                Class<?> reqClazz = ResponseConverter.getHttpRequestClazz();
+                if (reqClazz != null) {
+                    clazz = reqClazz;
+                    return clazz;
+                }
                 Pattern pattern;
                 if (versionCode < 154)
                     pattern = Pattern.compile("^com\\.netease\\.cloudmusic\\.[a-z]\\.[a-z]\\.[a-z]\\.[a-z]$");
@@ -657,7 +901,9 @@ public class ClassHelper {
         }
 
         public static Uri getUri(Context context, Object eapi) throws IllegalAccessException, NullPointerException {
-            Field uriField = XposedHelpers.findFirstFieldByExactType(getClazz(context), Uri.class);
+            if (eapi == null)
+                return null;
+            Field uriField = XposedHelpers.findFirstFieldByExactType(eapi.getClass(), Uri.class);
             uriField.setAccessible(true);
             return (Uri) uriField.get(eapi);
         }
@@ -672,6 +918,23 @@ public class ClassHelper {
 
         static Class<?> getClazz(Context context) {
             if (clazz == null) {
+                Class<?> httpReqClazz = ResponseConverter.getHttpRequestClazz();
+                if (httpReqClazz != null) {
+                    Class<?> cur = httpReqClazz;
+                    while (cur != null && cur != Object.class) {
+                        for (Field field : cur.getDeclaredFields()) {
+                            Class<?> ft = field.getType();
+                            if (!Modifier.isAbstract(ft.getModifiers())
+                                    && Modifier.isPublic(ft.getModifiers())
+                                    && Serializable.class.isAssignableFrom(ft)
+                                    && Stream.of(ft.getDeclaredFields()).anyMatch(m -> m.getType() == LinkedHashMap.class)) {
+                                clazz = ft;
+                                return clazz;
+                            }
+                        }
+                        cur = cur.getSuperclass();
+                    }
+                }
                 Pattern pattern;
                 if (versionCode < 154)
                     pattern = Pattern.compile("^com\\.netease\\.cloudmusic\\.[a-z]\\.[a-z]\\.[a-z]\\.[a-z]$");
@@ -707,16 +970,41 @@ public class ClassHelper {
         }
 
         public static LinkedHashMap<String, String> getParams(Context context, Object eapi) throws IllegalAccessException, NullPointerException {
-            List<Method> list = new ArrayList<>(Arrays.asList(findMethodsByExactParameters(eapi.getClass(), getClazz(context))));
-            if (list != null && list.size() != 0) {
-                Object params = XposedHelpers.callMethod(eapi, list.get(0).getName());
+            Class<?> paramsClazz = getClazz(context);
+            if (eapi == null || paramsClazz == null)
+                return new LinkedHashMap<>();
+            Object params = null;
+            try {
+                Field paramsField = XposedHelpers.findFirstFieldByExactType(eapi.getClass(), paramsClazz);
+                paramsField.setAccessible(true);
+                params = paramsField.get(eapi);
+            } catch (Throwable ignored) {
+            }
+            if (params == null) {
+                Class<?> cur = eapi.getClass();
+                while (cur != null && cur != Object.class) {
+                    Method[] methods = findMethodsByExactParameters(cur, paramsClazz);
+                    if (methods != null && methods.length > 0) {
+                        methods[0].setAccessible(true);
+                        try {
+                            params = methods[0].invoke(eapi);
+                        } catch (Throwable ignored) {
+                        }
+                        break;
+                    }
+                    cur = cur.getSuperclass();
+                }
+            }
+            if (params != null) {
                 LinkedHashMap<String, String> map = (LinkedHashMap<String, String>) getParamsMapField(context).get(params);
                 Uri uri = HttpUrl.getUri(context, eapi);
-                for (String name : uri.getQueryParameterNames()) {
-                    String val = uri.getQueryParameter(name);
-                    map.put(name, val != null ? val : "");
+                if (uri != null) {
+                    for (String name : uri.getQueryParameterNames()) {
+                        String val = uri.getQueryParameter(name);
+                        map.put(name, val != null ? val : "");
+                    }
                 }
-                return (LinkedHashMap<String, String>) getParamsMapField(context).get(params);
+                return map;
             }
             return new LinkedHashMap<>();
         }
@@ -731,6 +1019,12 @@ public class ClassHelper {
 
         static Class<?> getClazz(Context context) {
             if (clazz == null) {
+                String resolved = resolvedClassMap != null ? resolvedClassMap.get(KEY_HTTP_INTERCEPTOR) : null;
+                if (resolved != null) {
+                    clazz = findClassIfExists(resolved, classLoader);
+                    if (clazz != null)
+                        return clazz;
+                }
                 Pattern pattern;
                 if (versionCode < 154)
                     pattern = Pattern.compile("^com\\.netease\\.cloudmusic\\.[a-z]\\.[a-z]\\.[a-z]");
@@ -757,11 +1051,17 @@ public class ClassHelper {
         public static List<Method> getMethodList(Context context) {
             if (methodList == null) {
                 methodList = new ArrayList<>();
-                methodList.addAll(Stream.of(getClazz(context).getDeclaredMethods())
-                        .filter(m -> m.getExceptionTypes().length == 1)
-                        .filter(m -> m.getParameterTypes().length == 5)
-                        .filter(m -> m.getReturnType().getName().contains("Response"))
-                        .toList());
+                Class<?> target = getClazz(context);
+                if (target != null) {
+                    List<Method> fiveArgResponseMethods = Stream.of(target.getDeclaredMethods())
+                            .filter(m -> m.getParameterTypes().length == 5)
+                            .filter(m -> m.getReturnType().getName().contains("Response"))
+                            .toList();
+                    List<Method> withThrows = Stream.of(fiveArgResponseMethods)
+                            .filter(m -> m.getExceptionTypes().length == 1)
+                            .toList();
+                    methodList.addAll(!withThrows.isEmpty() ? withThrows : fiveArgResponseMethods);
+                }
             }
             return methodList;
         }

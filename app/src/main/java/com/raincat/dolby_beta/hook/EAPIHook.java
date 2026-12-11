@@ -12,6 +12,8 @@ import com.raincat.dolby_beta.helper.SettingHelper;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.lang.reflect.Method;
+
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
@@ -28,7 +30,16 @@ import de.robv.android.xposed.XposedBridge;
 
 public class EAPIHook {
     public EAPIHook(final Context context) {
-        XposedBridge.hookMethod(ClassHelper.HttpResponse.getResultMethod(context), new XC_MethodHook() {
+        final Method converterMethod = ClassHelper.ResponseConverter.getMethod();
+        final boolean isConverterHook = converterMethod != null;
+        Method targetMethod = isConverterHook ? converterMethod : ClassHelper.HttpResponse.getResultMethod(context);
+        if (targetMethod == null) {
+            XposedBridge.log("dolby_beta: EAPIHook targetMethod is null");
+            return;
+        }
+        XposedBridge.log("dolby_beta: EAPIHook hooked " + targetMethod.getDeclaringClass().getName() + "." + targetMethod.getName() + " (converter=" + isConverterHook + ")");
+
+        XposedBridge.hookMethod(targetMethod, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 //代理和黑胶都未开启
@@ -43,10 +54,15 @@ public class EAPIHook {
                 if (TextUtils.isEmpty(original)) {
                     return;
                 }
-                ClassHelper.HttpResponse httpResponse = new ClassHelper.HttpResponse(param.thisObject);
-                Object eapi = httpResponse.getEapi(context);
+                Object eapi;
+                if (isConverterHook) {
+                    eapi = param.args != null && param.args.length > 0 ? param.args[0] : null;
+                } else {
+                    ClassHelper.HttpResponse httpResponse = new ClassHelper.HttpResponse(param.thisObject);
+                    eapi = httpResponse.getEapi(context);
+                }
                 Uri uri = ClassHelper.HttpUrl.getUri(context, eapi);
-                if (!uri.getPath().contains("/eapi/"))
+                if (uri == null || uri.getPath() == null || !uri.getPath().contains("/eapi/"))
                     return;
                 String path = uri.getPath();
 

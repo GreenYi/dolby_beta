@@ -5,6 +5,7 @@ import android.content.Context;
 import com.raincat.dolby_beta.helper.ClassHelper;
 
 import java.lang.reflect.Method;
+import java.util.List;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -24,12 +25,19 @@ public class CdnHook {
     public CdnHook(Context context, int versionCode) {
         if (versionCode < 138)
             return;
-        for (Method m : ClassHelper.HttpInterceptor.getMethodList(context))
+        List<Method> methods = ClassHelper.HttpInterceptor.getMethodList(context);
+        if (methods == null || methods.isEmpty()) {
+            XposedBridge.log("dolby_beta: CdnHook methods empty");
+            return;
+        }
+        XposedBridge.log("dolby_beta: CdnHook hooked " + methods.size() + " method(s) on " + methods.get(0).getDeclaringClass().getName());
+        for (Method m : methods)
             XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     super.beforeHookedMethod(param);
-                    param.setResult(param.args[2]);
+                    if (param.args != null && param.args.length > 2 && param.args[2] != null)
+                        param.setResult(param.args[2]);
                 }
             });
     }

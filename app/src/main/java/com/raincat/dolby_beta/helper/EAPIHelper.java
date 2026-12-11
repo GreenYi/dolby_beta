@@ -7,6 +7,7 @@ import com.raincat.dolby_beta.model.NeteaseSongListBean;
 import com.raincat.dolby_beta.net.Http;
 import com.raincat.dolby_beta.utils.NeteaseAES2;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
@@ -28,28 +29,35 @@ public class EAPIHelper {
     private static final Gson gson = new Gson();
 
     /**
-     * 解除下载加密
+     * 解除下载加密与试听标记
      */
     public static String modifyPlayer(String original) {
-        NeteaseSongListBean listBean = gson.fromJson(original, NeteaseSongListBean.class);
-
-        NeteaseSongListBean modifyListBean = new NeteaseSongListBean();
-        modifyListBean.setCode(200);
-        modifyListBean.setData(new ArrayList<>());
-        for (NeteaseSongListBean.DataBean dataBean : listBean.getData()) {
-            //flag与8非0为云盘歌曲
-            if ((dataBean.getFlag() & 0x8) == 0) {
-
-                dataBean.setFee(0);
-                dataBean.setFlag(0);
-                dataBean.setPayed(0);
-                dataBean.setFreeTrialInfo(null);
-                if (dataBean.getUrl() != null && dataBean.getUrl().contains("?"))
-                    dataBean.setUrl(dataBean.getUrl().substring(0, dataBean.getUrl().indexOf("?")));
+        try {
+            JSONObject root = new JSONObject(original);
+            root.put("code", 200);
+            JSONArray data = root.optJSONArray("data");
+            if (data != null) {
+                for (int i = 0; i < data.length(); i++) {
+                    JSONObject item = data.optJSONObject(i);
+                    if (item == null)
+                        continue;
+                    // flag与8非0为云盘歌曲
+                    if ((item.optInt("flag", 0) & 0x8) == 0) {
+                        item.put("fee", 0);
+                        item.put("flag", 0);
+                        item.put("payed", 0);
+                        item.remove("freeTrialInfo");
+                        String url = item.optString("url", null);
+                        if (url != null && url.contains("?")) {
+                            item.put("url", url.substring(0, url.indexOf("?")));
+                        }
+                    }
+                }
             }
-            modifyListBean.getData().add(dataBean);
+            return root.toString();
+        } catch (Exception e) {
+            return original;
         }
-        return gson.toJson(modifyListBean);
     }
 
     /**
